@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -47,6 +48,17 @@ func installService() error {
 		return err
 	}
 	defer s.Close()
+
+	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 15 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: time.Minute},
+	}, 24*60*60); err != nil {
+		if deleteErr := s.Delete(); deleteErr != nil {
+			return fmt.Errorf("configure service recovery: %w; remove unconfigured service: %v", err, deleteErr)
+		}
+		return fmt.Errorf("configure service recovery: %w", err)
+	}
 
 	return nil
 }

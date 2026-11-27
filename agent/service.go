@@ -13,6 +13,23 @@ const serviceName = "SystemMonitorAgent"
 
 type systemMonitorService struct{}
 
+// runAgentOnce sends one accepted heartbeat, then runs a single collection
+// cycle. Retries apply only to the heartbeat request; event upload retries are
+// handled by the normal batch processor.
+func runAgentOnce(
+	ctx context.Context,
+	sendHeartbeat func(context.Context) error,
+	collect func(context.Context) error,
+) error {
+	heartbeatCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := retryWithBackoff(heartbeatCtx, sendHeartbeat); err != nil {
+		return err
+	}
+	log.Println("[+] Secrust heartbeat accepted")
+	return collect(ctx)
+}
+
 func (s *systemMonitorService) Execute(
 	args []string,
 	r <-chan svc.ChangeRequest,
@@ -22,7 +39,7 @@ func (s *systemMonitorService) Execute(
 
 	log.Println("[+] System Monitor Service starting...")
 
-	stop := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 
 	status <- svc.Status{
@@ -37,17 +54,17 @@ func (s *systemMonitorService) Execute(
 		ticker := time.NewTicker(CollectionInterval)
 		defer ticker.Stop()
 
-		if err := runAgentCycle(); err != nil {
+		if err := runAgentCycleContext(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("[!] Initial agent cycle failed: %v", err)
 		}
 
 		for {
 			select {
 			case <-ticker.C:
-				if err := runAgentCycle(); err != nil {
+				if err := runAgentCycleContext(ctx); err != nil && ctx.Err() == nil {
 					log.Printf("[!] Scheduled agent cycle failed: %v", err)
 				}
-			case <-stop:
+			case <-ctx.Done():
 				log.Println("[*] Collection loop stopped.")
 				return
 			}
@@ -70,37 +87,13 @@ func (s *systemMonitorService) Execute(
 			return
 		}
 
-		ticker := time.NewTicker(cfg.HeartbeatInterval())
-		defer ticker.Stop()
-
-		send := func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-
-			if err := client.SendHeartbeat(ctx); err != nil {
-				log.Printf("[!] Heartbeat failed: %v", err)
-				return
-			}
-			log.Println("[+] Secrust heartbeat accepted")
-		}
-
-		send()
-
-		for {
-			select {
-			case <-ticker.C:
-				send()
-			case <-stop:
-				log.Println("[*] Heartbeat loop stopped.")
-				return
-			}
-		}
+		runHeartbeatLoop(ctx, client, cfg.HeartbeatInterval())
 	}()
 
 	for {
 		change, ok := <-r
 		if !ok {
-			close(stop)
+			cancel()
 			wg.Wait()
 			return false, 0
 		}
@@ -109,7 +102,7 @@ func (s *systemMonitorService) Execute(
 		case svc.Stop, svc.Shutdown:
 			log.Println("[*] Stop request received.")
 			status <- svc.Status{State: svc.StopPending}
-			close(stop)
+			cancel()
 			wg.Wait()
 			log.Println("[+] System Monitor Service stopped.")
 			status <- svc.Status{State: svc.Stopped}
@@ -117,6 +110,40 @@ func (s *systemMonitorService) Execute(
 
 		case svc.Interrogate:
 			status <- change.CurrentStatus
+		}
+	}
+}
+
+func runHeartbeatLoop(ctx context.Context, client *SecrustClient, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	send := func() {
+		heartbeatCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		err := retryWithBackoff(heartbeatCtx, func(requestCtx context.Context) error {
+			return client.SendHeartbeat(requestCtx)
+		})
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("[!] Heartbeat failed: %v", err)
+			}
+			return
+		}
+		log.Println("[+] Secrust heartbeat accepted")
+	}
+
+	send()
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("[*] Heartbeat loop stopped.")
+			return
+		case <-ticker.C:
+			send()
 		}
 	}
 }

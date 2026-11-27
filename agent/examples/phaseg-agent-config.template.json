@@ -1,0 +1,8 @@
+{
+  "server_url": "http://127.0.0.1:8080",
+  "host_id": "",
+  "agent_key": "",
+  "heartbeat_interval_seconds": 30,
+  "max_events_per_cycle": 5,
+  "initial_event_record_lookback": 10
+}

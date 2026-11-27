@@ -1,9 +1,18 @@
 ﻿# Build artifacts
 agent/system-agent.exe
+/agent/dev-builds/
+*.exe
 
 # Runtime data
 agent/*.json
 agent/*.log
+*.log
+*.tmp
+agent_state.json
+managed-agent-state.json
+managed-agent-ready-*.json
+enrollment.json
+secrust-agent-key.txt
 
 # Environment / secrets
 .env

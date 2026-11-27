@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,13 +21,14 @@ const (
 	AgentVersion       = "0.1.0"
 	HostID             = "windows-agent"
 	CollectionInterval = 30 * time.Second
-	DataDirectory      = `C:\ProgramData\SystemMonitor`
 )
+
+var DataDirectory = `C:\ProgramData\SystemMonitor`
 
 func initLogger() {
 	logFilePath := filepath.Join(DataDirectory, "agent.log")
 
-	if err := os.MkdirAll(DataDirectory, 0755); err != nil {
+	if err := ensureSecureDataDirectory(DataDirectory); err != nil {
 		log.Println("[!] Failed to create data directory:", err)
 		return
 	}
@@ -31,11 +36,16 @@ func initLogger() {
 	file, err := os.OpenFile(
 		logFilePath,
 		os.O_APPEND|os.O_CREATE|os.O_WRONLY,
-		0644,
+		0600,
 	)
 
 	if err != nil {
 		log.Println("[!] Failed to open log file:", err)
+		return
+	}
+	if err := restrictPathAccess(logFilePath, false); err != nil {
+		_ = file.Close()
+		log.Println("[!] Failed to restrict log file access:", err)
 		return
 	}
 
@@ -44,8 +54,9 @@ func initLogger() {
 }
 
 type SecurityEvent struct {
-	EventID int `json:"event_id"`
-	// RecordID    string `json:"record_id"`
+	EventID     int    `json:"event_id"`
+	RecordID    string `json:"record_id,omitempty"`
+	Channel     string `json:"channel,omitempty"`
 	Timestamp   string `json:"timestamp"`
 	Computer    string `json:"computer"`
 	AccountName string `json:"account"`
@@ -77,6 +88,8 @@ type AgentState struct {
 	Status             string `json:"status"`
 	LastHeartbeat      string `json:"last_heartbeat"`
 	LastEventTimestamp string `json:"last_event_timestamp"`
+	LastEventChannel   string `json:"last_event_channel,omitempty"`
+	LastEventRecordID  uint64 `json:"last_event_record_id,omitempty"`
 }
 
 func parseEventType(eventID int) string {
@@ -98,8 +111,9 @@ func deduplicateEvents(events []SecurityEvent) []SecurityEvent {
 
 	for _, event := range events {
 		key := fmt.Sprintf(
-			"%d|%s|%s|%s|%s|%s|%s",
+			"%d|%s|%s|%s|%s|%s|%s|%s",
 			event.EventID,
+			event.RecordID,
 			event.Timestamp,
 			event.Computer,
 			event.AccountName,
@@ -119,105 +133,107 @@ func deduplicateEvents(events []SecurityEvent) []SecurityEvent {
 	return unique
 }
 
-func getValue(line, prefix string) string {
-	return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+type windowsEventRecord struct {
+	System struct {
+		EventID       int    `xml:"EventID"`
+		EventRecordID string `xml:"EventRecordID"`
+		Channel       string `xml:"Channel"`
+		Computer      string `xml:"Computer"`
+		TimeCreated   struct {
+			SystemTime string `xml:"SystemTime,attr"`
+		} `xml:"TimeCreated"`
+	} `xml:"System"`
+	EventData struct {
+		Data []struct {
+			Name  string `xml:"Name,attr"`
+			Value string `xml:",chardata"`
+		} `xml:"Data"`
+	} `xml:"EventData"`
 }
 
 func parseEvents(output string) []SecurityEvent {
+	events, _ := parseWindowsEventXML(output)
+	return events
+}
+
+func parseWindowsEventXML(output string) ([]SecurityEvent, error) {
 	var events []SecurityEvent
-
-	blocks := strings.Split(output, "Event[")
-
-	for _, block := range blocks[1:] {
-		event := SecurityEvent{}
-
-		lines := strings.Split(block, "\n")
-
-		inSubject := false
-		inNewLogon := false
-
-		for _, rawLine := range lines {
-			line := strings.TrimSpace(rawLine)
-
-			if strings.HasPrefix(line, "Event ID:") {
-				value := getValue(line, "Event ID:")
-
-				id, err := strconv.Atoi(value)
-				if err == nil {
-					event.EventID = id
-					event.EventType = parseEventType(id)
-				}
-			}
-			// if strings.HasPrefix(line, "Record ID:") {
-			// 	event.RecordID = getValue(line, "Record ID:")
-			// }
-
-			if strings.HasPrefix(line, "Date:") {
-				event.Timestamp = getValue(line, "Date:")
-			}
-
-			if strings.HasPrefix(line, "Computer:") {
-				event.Computer = getValue(line, "Computer:")
-			}
-
-			if line == "Subject:" {
-				inSubject = true
-				inNewLogon = false
-				continue
-			}
-
-			if line == "New Logon:" {
-				inNewLogon = true
-				inSubject = false
-				continue
-			}
-
-			if line == "Logon Information:" ||
-				line == "Process Information:" ||
-				line == "Network Information:" ||
-				line == "Failure Information:" {
-
-				inSubject = false
-				inNewLogon = false
-				continue
-			}
-
-			if strings.HasPrefix(line, "Account Name:") {
-				value := getValue(line, "Account Name:")
-
-				if event.EventID == 4624 && inNewLogon {
-					event.AccountName = value
-				}
-
-				if (event.EventID == 4625 ||
-					event.EventID == 4672) && inSubject {
-
-					event.AccountName = value
-				}
-			}
-
-			if strings.HasPrefix(line, "Logon Type:") {
-				event.LogonType = getValue(line, "Logon Type:")
-			}
-
-			if strings.HasPrefix(line, "Process Name:") {
-				event.ProcessName = getValue(line, "Process Name:")
-			}
-
-			if strings.HasPrefix(line, "Source Network Address:") {
-				event.SourceIP = getValue(
-					line,
-					"Source Network Address:",
-				)
-			}
-		}
-
-		if event.EventID != 0 {
-			events = append(events, event)
+	output = strings.TrimSpace(output)
+	if output == "" {
+		return events, nil
+	}
+	if strings.HasPrefix(output, "<?xml") {
+		if end := strings.Index(output, "?>"); end >= 0 {
+			output = strings.TrimSpace(output[end+2:])
 		}
 	}
 
-	return events
+	decoder := xml.NewDecoder(strings.NewReader("<Events>" + output + "</Events>"))
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode event XML: %w", err)
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok || start.Name.Local != "Event" {
+			continue
+		}
+
+		var record windowsEventRecord
+		if err := decoder.DecodeElement(&record, &start); err != nil {
+			return nil, fmt.Errorf("decode event record: %w", err)
+		}
+		id := record.System.EventID
+		if id != 4624 && id != 4625 && id != 4672 {
+			continue
+		}
+		recordID := strings.TrimSpace(record.System.EventRecordID)
+		parsedRecordID, err := strconv.ParseUint(recordID, 10, 64)
+		if err != nil || parsedRecordID == 0 {
+			return nil, fmt.Errorf("supported event %d has an invalid EventRecordID", id)
+		}
+
+		data := make(map[string]string, len(record.EventData.Data))
+		for _, field := range record.EventData.Data {
+			data[field.Name] = strings.TrimSpace(field.Value)
+		}
+		accountName := eventDataValue(data, "TargetUserName")
+		if accountName == "" || id == 4672 {
+			accountName = eventDataValue(data, "SubjectUserName")
+		}
+		timestamp := strings.TrimSpace(record.System.TimeCreated.SystemTime)
+		parsedTimestamp, err := time.Parse(time.RFC3339Nano, timestamp)
+		if err != nil {
+			return nil, fmt.Errorf("supported event %d has an invalid timestamp", id)
+		}
+		timestamp = parsedTimestamp.UTC().Format(time.RFC3339Nano)
+
+		events = append(events, SecurityEvent{
+			EventID:     id,
+			RecordID:    recordID,
+			Channel:     strings.TrimSpace(record.System.Channel),
+			Timestamp:   timestamp,
+			Computer:    strings.TrimSpace(record.System.Computer),
+			AccountName: accountName,
+			EventType:   parseEventType(id),
+			LogonType:   eventDataValue(data, "LogonType"),
+			ProcessName: eventDataValue(data, "ProcessName"),
+			SourceIP:    eventDataValue(data, "IpAddress"),
+		})
+	}
+	sort.Slice(events, func(i, j int) bool {
+		left, _ := strconv.ParseUint(events[i].RecordID, 10, 64)
+		right, _ := strconv.ParseUint(events[j].RecordID, 10, 64)
+		return left < right
+	})
+	return events, nil
+}
+
+func eventDataValue(data map[string]string, name string) string {
+	return strings.TrimSpace(data[name])
 }
 
 func calculateRisk(event SecurityEvent) int {
@@ -272,17 +288,20 @@ func saveJSON(filename string, data interface{}) error {
 		return err
 	}
 
-	if err := os.MkdirAll(DataDirectory, 0755); err != nil {
+	if err := ensureSecureDataDirectory(DataDirectory); err != nil {
 		return err
 	}
 
 	filePath := filepath.Join(DataDirectory, filename)
 
-	return os.WriteFile(
+	if err := os.WriteFile(
 		filePath,
 		content,
-		0644,
-	)
+		0600,
+	); err != nil {
+		return err
+	}
+	return restrictPathAccess(filePath, false)
 }
 func parseEventTime(value string) time.Time {
 	layouts := []string{
@@ -299,6 +318,27 @@ func parseEventTime(value string) time.Time {
 	}
 
 	return time.Time{}
+}
+
+func loadLastEventTimestamp() string {
+	state, err := loadAgentCheckpoint()
+	if err != nil {
+		return ""
+	}
+	return state.LastEventTimestamp
+}
+
+func loadAgentCheckpoint() (AgentState, error) {
+	statePath := filepath.Join(DataDirectory, "agent_state.json")
+	stateData, err := os.ReadFile(statePath)
+	if err != nil {
+		return AgentState{}, err
+	}
+	var state AgentState
+	if err := json.Unmarshal(stateData, &state); err != nil {
+		return AgentState{}, err
+	}
+	return state, nil
 }
 
 func detectBruteForce(events []SecurityEvent) []Alert {
@@ -419,6 +459,11 @@ func detectSuccessfulAfterBruteForce(
 			continue
 		}
 
+		successIP := strings.TrimSpace(success.SourceIP)
+		if successIP == "" || successIP == "-" {
+			continue
+		}
+
 		successTime := parseEventTime(
 			success.Timestamp,
 		)
@@ -432,6 +477,9 @@ func detectSuccessfulAfterBruteForce(
 		for _, failed := range events {
 
 			if failed.EventID != 4625 {
+				continue
+			}
+			if strings.TrimSpace(failed.SourceIP) != successIP {
 				continue
 			}
 
@@ -493,6 +541,9 @@ func detectSuccessfulAfterBruteForce(
 }
 
 func saveAgentState() error {
+	if err := ensureSecureDataDirectory(DataDirectory); err != nil {
+		return err
+	}
 
 	hostname, err := os.Hostname()
 
@@ -500,8 +551,21 @@ func saveAgentState() error {
 		hostname = "unknown"
 	}
 
+	previousState := AgentState{}
+	statePath := filepath.Join(DataDirectory, "agent_state.json")
+	if data, err := os.ReadFile(statePath); err == nil {
+		if json.Unmarshal(data, &previousState) != nil {
+			previousState = AgentState{}
+		}
+	}
+
+	agentID := HostID
+	if cfg, err := LoadAgentConfig(); err == nil && cfg.HostID != "" {
+		agentID = cfg.HostID
+	}
+
 	state := AgentState{
-		AgentID: HostID,
+		AgentID: agentID,
 
 		Hostname: hostname,
 
@@ -514,6 +578,9 @@ func saveAgentState() error {
 		LastHeartbeat: time.Now().Format(
 			time.RFC3339,
 		),
+		LastEventTimestamp: previousState.LastEventTimestamp,
+		LastEventChannel:   previousState.LastEventChannel,
+		LastEventRecordID:  previousState.LastEventRecordID,
 	}
 
 	return saveJSON(
@@ -523,382 +590,198 @@ func saveAgentState() error {
 }
 
 func runAgentCycle() error {
+	return runAgentCycleContext(context.Background())
+}
 
-	fmt.Println()
+func runAgentCycleContext(ctx context.Context) error {
 	fmt.Println("[*] Updating agent state...")
-
-	err := saveAgentState()
-
+	if err := saveAgentState(); err != nil {
+		return fmt.Errorf("save agent state before collection: %w", err)
+	}
+	checkpoint, err := loadAgentCheckpoint()
 	if err != nil {
-		fmt.Println(
-			"[!] Agent state error:",
-			err,
-		)
-	} else {
-		fmt.Println(
-			"[+] Agent state updated",
-		)
+		return fmt.Errorf("load event checkpoint: %w", err)
 	}
 
-	fmt.Println()
-	fmt.Println(
-		"[*] Collecting Windows Security Events...",
-	)
-
-	cmd := exec.Command(
-		"wevtutil",
-		"qe",
-		"Security",
-		`/q:*[System[(EventID=4624 or EventID=4625 or EventID=4672)]]`,
-		"/c:100",
-		"/rd:true",
-		"/f:text",
-	)
-
-	output, err := cmd.CombinedOutput()
-
+	logBounds, err := readSecurityEventLogBounds(ctx)
 	if err != nil {
-
-		fmt.Println(
-			"[!] Collection failed",
-		)
-
-		fmt.Println(
-			string(output),
-		)
-
 		return err
 	}
-
-	fmt.Println(
-		"[+] Raw events collected",
+	cfg, err := LoadAgentConfig()
+	if err != nil {
+		return fmt.Errorf("load Secrust sync config: %w", err)
+	}
+	assessment := assessEventLogCursor(
+		checkpoint.LastEventChannel,
+		checkpoint.LastEventRecordID,
+		logBounds,
 	)
-
-	events := parseEvents(string(output))
-
-	if len(events) == 0 {
-		fmt.Println("[*] No new events found.")
+	if checkpoint.LastEventChannel == "" && checkpoint.LastEventRecordID == 0 &&
+		cfg.InitialEventRecordLookback > 0 {
+		initialCursor := initialEventCursor(logBounds, cfg.InitialEventRecordLookback)
+		if initialCursor > 0 {
+			if err := initializeEventCheckpoint(securityEventChannel, initialCursor); err != nil {
+				return fmt.Errorf("save initial bounded event cursor: %w", err)
+			}
+			assessment.StartRecordID = initialCursor
+		}
+	}
+	if assessment.LogReset {
+		fmt.Println("[!] Security Event Log reset detected; resuming from retained records")
+		log.Printf("Security Event Log reset detected; resuming from retained records")
+	}
+	if assessment.ChannelChange {
+		fmt.Println("[!] Event checkpoint channel changed; starting from retained records")
+		log.Printf("event checkpoint channel changed; starting from retained records")
+	}
+	if assessment.RetentionGap {
+		fmt.Println("[!] Potential Security Event Log retention gap: older records may no longer be available")
+		log.Printf("potential Security Event Log retention gap; older matching records may no longer be available")
+	}
+	if logBounds.RecordCount == 0 {
+		fmt.Println("[*] Security Event Log is empty; no new events found")
 		return nil
 	}
 
-	lastTimestamp := ""
-
-	statePath := filepath.Join(
-		DataDirectory,
-		"agent_state.json",
-	)
-
-	stateData, err := os.ReadFile(statePath)
-
-	if err == nil {
-		var state AgentState
-
-		if json.Unmarshal(stateData, &state) == nil {
-			lastTimestamp = state.LastEventTimestamp
-		}
-	}
-
-	if lastTimestamp != "" {
-		fmt.Println("[*] Last processed event:", lastTimestamp)
-
-		filteredEvents := make([]SecurityEvent, 0)
-
-		for _, event := range events {
-
-			if event.Timestamp > lastTimestamp {
-				filteredEvents = append(
-					filteredEvents,
-					event,
-				)
+	fmt.Printf("[*] Collecting Security events in pages of up to %d\n", eventPageSize)
+	processed := 0
+	err = drainEventPagesLimited(
+		ctx,
+		assessment.StartRecordID,
+		cfg.MaxEventsPerCycle,
+		readSecurityEventPage,
+		func(batchCtx context.Context, events []SecurityEvent) error {
+			if err := processSecurityEventBatch(batchCtx, events); err != nil {
+				return err
 			}
-		}
-
-		events = filteredEvents
-	}
-
-	fmt.Println(
-		"[+] New events after timestamp filter:",
-		len(events),
+			processed += len(events)
+			return nil
+		},
 	)
-
-	if len(events) == 0 {
+	if err != nil {
+		return err
+	}
+	if processed == 0 {
 		fmt.Println("[*] No new events found.")
 		return nil
 	}
-
-	fmt.Printf(
-		"[+] Parsed events: %d\n",
-		len(events),
-	)
-
-	events = deduplicateEvents(events)
-
-	fmt.Printf(
-		"[+] Unique events: %d\n",
-		len(events),
-	)
-
-	enrichEvents(events)
-
-	err = saveJSON(
-		"events.json",
-		events,
-	)
-
-	if err != nil {
-
-		fmt.Println(
-			"[!] Failed to save events:",
-			err,
-		)
-
-		return err
-	}
-
-	fmt.Println(
-		"[+] Events saved to events.json",
-	)
-
-	fmt.Println()
-
-	for i, event := range events {
-
-		fmt.Println(
-			"--------------------------------",
-		)
-
-		fmt.Printf(
-			"Event #%d\n",
-			i+1,
-		)
-
-		fmt.Println(
-			"--------------------------------",
-		)
-
-		fmt.Println(
-			"Event ID     :",
-			event.EventID,
-		)
-
-		fmt.Println(
-			"Event Type   :",
-			event.EventType,
-		)
-
-		fmt.Println(
-			"Timestamp    :",
-			event.Timestamp,
-		)
-
-		fmt.Println(
-			"Computer     :",
-			event.Computer,
-		)
-
-		fmt.Println(
-			"Account      :",
-			event.AccountName,
-		)
-
-		fmt.Println(
-			"Logon Type   :",
-			event.LogonType,
-		)
-
-		fmt.Println(
-			"Process      :",
-			event.ProcessName,
-		)
-
-		fmt.Println(
-			"Source IP    :",
-			event.SourceIP,
-		)
-
-		fmt.Println(
-			"Risk Score   :",
-			event.RiskScore,
-		)
-
-		fmt.Println(
-			"Severity     :",
-			event.Severity,
-		)
-	}
-
-	fmt.Println()
-	fmt.Println(
-		"[*] Running detection engine...",
-	)
-
-	var alerts []Alert
-
-	bruteForceAlerts :=
-		detectBruteForce(events)
-
-	alerts = append(
-		alerts,
-		bruteForceAlerts...,
-	)
-
-	successAlerts :=
-		detectSuccessfulAfterBruteForce(
-			events,
-		)
-
-	alerts = append(
-		alerts,
-		successAlerts...,
-	)
-
-	if len(alerts) == 0 {
-
-		fmt.Println(
-			"[+] No security alerts detected",
-		)
-
-	} else {
-
-		fmt.Printf(
-			"[!] Alerts detected: %d\n",
-			len(alerts),
-		)
-
-		for _, alert := range alerts {
-
-			fmt.Println()
-			fmt.Println(
-				"================================",
-			)
-
-			fmt.Println(
-				"SECURITY ALERT",
-			)
-
-			fmt.Println(
-				"================================",
-			)
-
-			fmt.Println(
-				"Alert ID    :",
-				alert.ID,
-			)
-
-			fmt.Println(
-				"Type        :",
-				alert.AlertType,
-			)
-
-			fmt.Println(
-				"Severity    :",
-				alert.Severity,
-			)
-
-			fmt.Println(
-				"Risk Score  :",
-				alert.RiskScore,
-			)
-
-			fmt.Println(
-				"Description :",
-				alert.Description,
-			)
-
-			fmt.Println(
-				"Source IP   :",
-				alert.SourceIP,
-			)
-
-			fmt.Println(
-				"Account     :",
-				alert.Account,
-			)
-		}
-	}
-
-	err = saveJSON(
-		"alerts.json",
-		alerts,
-	)
-
-	if err != nil {
-
-		fmt.Println(
-			"[!] Failed to save alerts:",
-			err,
-		)
-
-		return err
-	}
-
-	if len(events) > 0 {
-		latestTimestamp := events[0].Timestamp
-
-		for _, event := range events {
-			if event.Timestamp > latestTimestamp {
-				latestTimestamp = event.Timestamp
-			}
-		}
-		// Upload collected events before advancing the local checkpoint.
-		cfg, configErr := LoadAgentConfig()
-		if configErr != nil {
-			fmt.Println("[!] Secrust sync config unavailable:", configErr)
-			return configErr
-		}
-
-		client, clientErr := NewSecrustClient(cfg)
-		if clientErr != nil {
-			fmt.Println("[!] Secrust client unavailable:", clientErr)
-			return clientErr
-		}
-
-		batch := make([]SecrustEvent, 0, len(events))
-		for _, event := range events {
-			mapped, mapErr := ToSecrustEvent(event)
-			if mapErr != nil {
-				fmt.Println("[!] Event mapping failed:", mapErr)
-				return mapErr
-			}
-			batch = append(batch, mapped)
-		}
-
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			20*time.Second,
-		)
-		syncErr := client.SendEvents(ctx, batch)
-		cancel()
-
-		if syncErr != nil {
-			fmt.Println("[!] Secrust event upload failed:", syncErr)
-			return syncErr
-		}
-
-		fmt.Printf("[+] Uploaded %d event(s) to Secrust\n", len(batch))
-		updateAgentLastEventTimestamp(latestTimestamp)
-	}
-
-	fmt.Println(
-		"[+] Alerts saved to alerts.json",
-	)
-
-	fmt.Println()
-	fmt.Println(
-		"================================",
-	)
-
-	fmt.Println(
-		"      COLLECTION COMPLETE",
-	)
-
-	fmt.Println(
-		"================================",
-	)
-
+	fmt.Printf("[+] Collection complete; accepted %d event(s)\n", processed)
 	return nil
 }
-func updateAgentLastEventTimestamp(timestamp string) {
+
+func processSecurityEventBatch(ctx context.Context, events []SecurityEvent) error {
+	events = deduplicateEvents(events)
+	if len(events) == 0 {
+		return fmt.Errorf("event page became empty after duplicate suppression")
+	}
+	enrichEvents(events)
+	if err := saveJSON("events.json", events); err != nil {
+		return fmt.Errorf("save collected event page: %w", err)
+	}
+
+	alerts := append(detectBruteForce(events), detectSuccessfulAfterBruteForce(events)...)
+	if err := saveJSON("alerts.json", alerts); err != nil {
+		return fmt.Errorf("save event alerts: %w", err)
+	}
+	if len(alerts) == 0 {
+		fmt.Println("[+] No security alerts detected in this page")
+	} else {
+		fmt.Printf("[!] Alerts detected in this page: %d\n", len(alerts))
+	}
+
+	cfg, err := LoadAgentConfig()
+	if err != nil {
+		return fmt.Errorf("load Secrust sync config: %w", err)
+	}
+	client, err := NewSecrustClient(cfg)
+	if err != nil {
+		return fmt.Errorf("create Secrust client: %w", err)
+	}
+	if err := uploadEventsAndCheckpoint(ctx, client, events); err != nil {
+		return fmt.Errorf("upload event page: %w", err)
+	}
+	fmt.Printf("[+] Uploaded and checkpointed %d event(s)\n", len(events))
+	return nil
+}
+
+func uploadEventsAndCheckpoint(
+	ctx context.Context,
+	client *SecrustClient,
+	events []SecurityEvent,
+) error {
+	if len(events) == 0 {
+		return nil
+	}
+
+	latestEventTime := parseEventTime(events[0].Timestamp)
+	for _, event := range events[1:] {
+		if eventTime := parseEventTime(event.Timestamp); eventTime.After(latestEventTime) {
+			latestEventTime = eventTime
+		}
+	}
+	if latestEventTime.IsZero() {
+		return fmt.Errorf("cannot checkpoint events without a valid timestamp")
+	}
+
+	checkpointChannel := ""
+	var checkpointRecordID uint64
+	for _, event := range events {
+		channel := strings.TrimSpace(event.Channel)
+		recordID := strings.TrimSpace(event.RecordID)
+		if recordID == "" {
+			if channel != "" {
+				return fmt.Errorf("event channel is set but EventRecordID is missing")
+			}
+			continue
+		}
+		if channel == "" {
+			return fmt.Errorf("event EventRecordID is not scoped to a channel")
+		}
+		parsedRecordID, err := strconv.ParseUint(recordID, 10, 64)
+		if err != nil || parsedRecordID == 0 {
+			return fmt.Errorf("event has an invalid EventRecordID")
+		}
+		if checkpointChannel != "" && checkpointChannel != channel {
+			return fmt.Errorf("event page contains multiple channels")
+		}
+		checkpointChannel = channel
+		if parsedRecordID > checkpointRecordID {
+			checkpointRecordID = parsedRecordID
+		}
+	}
+	if checkpointChannel != "" && checkpointRecordID == 0 {
+		return fmt.Errorf("event page has no usable EventRecordID")
+	}
+
+	batch := make([]SecrustEvent, 0, len(events))
+	for _, event := range events {
+		mapped, err := ToSecrustEvent(event)
+		if err != nil {
+			return err
+		}
+		batch = append(batch, mapped)
+	}
+
+	syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := retryWithBackoff(syncCtx, func(requestCtx context.Context) error {
+		return client.SendEvents(requestCtx, batch)
+	}); err != nil {
+		return err
+	}
+
+	latestTimestamp := latestEventTime.UTC().Format(time.RFC3339Nano)
+	if err := updateAgentCheckpoint(latestTimestamp, checkpointChannel, checkpointRecordID); err != nil {
+		return fmt.Errorf("save event checkpoint: %w", err)
+	}
+	return nil
+}
+
+func updateAgentLastEventTimestamp(timestamp string) error {
+	return updateAgentCheckpoint(timestamp, "", 0)
+}
+
+func updateAgentCheckpoint(timestamp, channel string, recordID uint64) error {
 	statePath := filepath.Join(
 		DataDirectory,
 		"agent_state.json",
@@ -906,16 +789,26 @@ func updateAgentLastEventTimestamp(timestamp string) {
 
 	data, err := os.ReadFile(statePath)
 	if err != nil {
-		return
+		return err
 	}
 
 	var state AgentState
 
 	if err := json.Unmarshal(data, &state); err != nil {
-		return
+		return err
 	}
 
-	state.LastEventTimestamp = timestamp
+	if currentTimestamp := parseEventTime(state.LastEventTimestamp); currentTimestamp.IsZero() ||
+		parseEventTime(timestamp).After(currentTimestamp) {
+		state.LastEventTimestamp = timestamp
+	}
+	if channel != "" {
+		if recordID == 0 {
+			return fmt.Errorf("cannot save a channel checkpoint without a record ID")
+		}
+		state.LastEventChannel = channel
+		state.LastEventRecordID = recordID
+	}
 
 	updatedData, err := json.MarshalIndent(
 		state,
@@ -923,21 +816,71 @@ func updateAgentLastEventTimestamp(timestamp string) {
 		"  ",
 	)
 	if err != nil {
-		return
+		return err
 	}
 
-	_ = os.WriteFile(
+	if err := os.WriteFile(
 		statePath,
 		updatedData,
-		0644,
-	)
+		0600,
+	); err != nil {
+		return err
+	}
+	return restrictPathAccess(statePath, false)
+}
+
+func initializeEventCheckpoint(channel string, recordID uint64) error {
+	if channel == "" || recordID == 0 {
+		return fmt.Errorf("initial event checkpoint requires a channel and record ID")
+	}
+	statePath := filepath.Join(DataDirectory, "agent_state.json")
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		return err
+	}
+	var state AgentState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return err
+	}
+	if state.LastEventChannel != "" || state.LastEventRecordID != 0 {
+		return nil
+	}
+	state.LastEventChannel = channel
+	state.LastEventRecordID = recordID
+	updated, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(statePath, updated, 0600); err != nil {
+		return err
+	}
+	return restrictPathAccess(statePath, false)
 }
 
 func main() {
+	if err := configureConsoleDataDirectory(os.Args, os.Getenv("SECRUST_AGENT_DATA_DIR")); err != nil {
+		fmt.Fprintln(os.Stderr, "[!] Invalid console configuration:", err)
+		os.Exit(2)
+	}
 	initLogger()
 
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "--once":
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			if err := runConsoleOnce(ctx); err != nil {
+				log.Printf("[!] One-shot agent run failed: %v", err)
+				os.Exit(1)
+			}
+			return
+
+		case "--managed-console":
+			if err := runManagedConsole(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+				log.Printf("[!] Managed agent stopped: %v", err)
+				os.Exit(1)
+			}
+			return
 
 		case "install":
 			err := installService()
@@ -985,26 +928,68 @@ func main() {
 		}
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	runConsoleAgent(ctx)
+}
+
+func runConsoleOnce(ctx context.Context) error {
+	cfg, err := LoadAgentConfig()
+	if err != nil {
+		return fmt.Errorf("load Secrust sync config: %w", err)
+	}
+	client, err := NewSecrustClient(cfg)
+	if err != nil {
+		return fmt.Errorf("create Secrust client: %w", err)
+	}
+	return runAgentOnce(ctx, client.SendHeartbeat, runAgentCycleContext)
+}
+
+func runContinuousCollectionLoop(
+	ctx context.Context,
+	interval time.Duration,
+	collect func(context.Context) error,
+) {
+	if interval <= 0 {
+		interval = CollectionInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		fmt.Println("[*] Starting collection cycle")
+		if err := collect(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[!] Agent cycle failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			log.Println("[+] Agent stopped gracefully")
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func runConsoleAgent(ctx context.Context) {
 	fmt.Println("================================")
 	fmt.Println("      SYSTEM MONITOR AGENT")
 	fmt.Println("================================")
 	fmt.Println("[+] Version:", AgentVersion)
-	fmt.Println("[+] Host ID:", HostID)
 	fmt.Println("[+] Collection interval:", CollectionInterval)
-	fmt.Println()
 
-	for {
-		fmt.Println("================================")
-		fmt.Println("     STARTING AGENT CYCLE")
-		fmt.Println("================================")
-
-		err := runAgentCycle()
-		if err != nil {
-			fmt.Println("[!] Agent cycle error:", err)
-		}
-
-		fmt.Println()
-		fmt.Println("[*] Next collection in", CollectionInterval)
-		time.Sleep(CollectionInterval)
+	if cfg, err := LoadAgentConfig(); err != nil {
+		log.Printf("[!] Heartbeat unavailable: %v", err)
+	} else if client, err := NewSecrustClient(cfg); err != nil {
+		log.Printf("[!] Heartbeat unavailable: %v", err)
+	} else {
+		heartbeatDone := make(chan struct{})
+		go func() {
+			defer close(heartbeatDone)
+			runHeartbeatLoop(ctx, client, cfg.HeartbeatInterval())
+		}()
+		runContinuousCollectionLoop(ctx, CollectionInterval, runAgentCycleContext)
+		<-heartbeatDone
+		return
 	}
+
+	runContinuousCollectionLoop(ctx, CollectionInterval, runAgentCycleContext)
 }

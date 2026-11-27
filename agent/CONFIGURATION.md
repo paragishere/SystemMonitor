@@ -1,5 +1,9 @@
 # Secrust Agent Configuration
 
+## Phase J managed development build
+
+The manager reports public backend reachability and accepted authenticated heartbeat evidence separately. After a verified cutover, launch the tested Phase J executable from a manually elevated PowerShell with `& .\tools\secrust-agent.ps1 start -UsePhaseJBuild`. The executable is built as `dev-builds/system-agent-phase-j.exe` with `go build -buildvcs=false -o dev-builds/system-agent-phase-j.exe .`. Status and stop verify the recorded PID, start time, executable and managed session regardless of which build is running. The Phase J build records successful event delivery after backend acknowledgement. The isolated config and EventRecordID checkpoint remain in the existing Phase G data directory.
+
 ## Recovery status — 2026-11-27
 
 The latest saved Phase G evidence records 21 synthetic browser scenarios passed, 21 real Security events persisted, 11 accepted managed-agent heartbeats, and checkpoint EventRecordID `340225` matching persisted data. This is historical validation, not a claim that the agent or backend is currently running. The VS Code backend launch does not start the agent. Use the managed `secrust-agent` commands only when intentionally operating the isolated development agent, and keep its existing credential and checkpoint files in place.

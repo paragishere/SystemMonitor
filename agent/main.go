@@ -771,6 +771,7 @@ func uploadEventsAndCheckpoint(
 	}
 
 	latestTimestamp := latestEventTime.UTC().Format(time.RFC3339Nano)
+	log.Println("[+] Secrust event delivery accepted")
 	if err := updateAgentCheckpoint(latestTimestamp, checkpointChannel, checkpointRecordID); err != nil {
 		return fmt.Errorf("save event checkpoint: %w", err)
 	}

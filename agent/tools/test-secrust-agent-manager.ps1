@@ -31,6 +31,11 @@ if (-not (Test-ManagedReadyMarker $readyMarker 12345 ('a' * 32)) -or
     if (-not (Get-VerifiedManagedProcess $fromJson)) { throw 'Expected matching process identity from manager JSON.' }
     $fromJson.StartTimeUtc = $startTime
     if (-not (Get-VerifiedManagedProcess $fromJson)) { throw 'Expected matching process identity with a parsed timestamp.' }
+    $fromJson.StartTimeUtc = $startTime.AddHours(-1)
+    if (Get-VerifiedManagedProcess $fromJson -AllowRetiredPID) { throw 'Restart must detect a reused PID.' }
+    $refused = $false
+    try { $null = Get-VerifiedManagedProcess $fromJson } catch { $refused = $true }
+    if (!$refused) { throw 'Stop must refuse a reused PID.' }
 }
 
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('SecrustAgentManagerTest-' + [Guid]::NewGuid().ToString('N'))

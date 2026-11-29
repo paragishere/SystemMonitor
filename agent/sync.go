@@ -67,7 +67,7 @@ func NewSecrustClient(cfg AgentConfig) (*SecrustClient, error) {
 	}
 
 	return &SecrustClient{
-		config: AgentConfig{ServerURL: strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/"), AgentKey: cfg.AgentKey, HostID: cfg.HostID},
+		config: AgentConfig{ServerURL: strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/"), AgentKey: cfg.AgentKey, HostID: cfg.HostID, Collectors: cfg.Collectors, USBInventory: cfg.USBInventory},
 		http: &http.Client{
 			Timeout: 15 * time.Second,
 			// The X-Agent-Key header is a bearer credential. Do not forward it
@@ -156,7 +156,11 @@ func isRetryableRequestError(err error) bool {
 }
 
 func (c *SecrustClient) SendHeartbeat(ctx context.Context) error {
-	return c.postJSON(ctx, "/api/endpoint/heartbeat", map[string]any{})
+	payload := map[string]any{}
+	if c.config.Collectors != nil {
+		payload["health"] = c.collectorHealth()
+	}
+	return c.postJSON(ctx, "/api/endpoint/heartbeat", payload)
 }
 
 func (c *SecrustClient) SendEvents(
@@ -217,7 +221,7 @@ func ToSecrustEvent(event SecurityEvent) (SecrustEvent, error) {
 
 	severity := strings.ToLower(strings.TrimSpace(event.Severity))
 	switch severity {
-	case "low", "medium", "high", "critical":
+	case "info", "low", "medium", "high", "critical":
 	default:
 		return SecrustEvent{}, fmt.Errorf("unsupported severity for event %d", event.EventID)
 	}

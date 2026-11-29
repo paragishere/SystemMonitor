@@ -50,6 +50,16 @@ func (s *systemMonitorService) Execute(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		if cfg, err := LoadAgentConfig(); err == nil {
+			if client, err := NewSecrustClient(cfg); err == nil {
+				collectorCtx, done := startUSBWorker(ctx, cfg, client)
+				wake, stop := subscribeUrgentCollectors(cfg.Collectors)
+				defer stop()
+				runCollectionLoopWithWake(collectorCtx, CollectionInterval, wake, runAgentCycleContext)
+				<-done
+				return
+			}
+		}
 
 		ticker := time.NewTicker(CollectionInterval)
 		defer ticker.Stop()

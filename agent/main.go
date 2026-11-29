@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	AgentVersion       = "0.1.0"
+	AgentVersion       = "0.2.3"
 	HostID             = "windows-agent"
 	CollectionInterval = 30 * time.Second
 )
@@ -49,7 +49,7 @@ func initLogger() {
 		return
 	}
 
-	log.SetOutput(file)
+	log.SetOutput(&rotatingAgentLog{file: file, path: logFilePath, limit: 4 << 20})
 	log.SetFlags(log.Ldate | log.Ltime)
 }
 
@@ -139,7 +139,10 @@ type windowsEventRecord struct {
 		EventRecordID string `xml:"EventRecordID"`
 		Channel       string `xml:"Channel"`
 		Computer      string `xml:"Computer"`
-		TimeCreated   struct {
+		Execution     struct {
+			ProcessID string `xml:"ProcessID,attr"`
+		} `xml:"Execution"`
+		TimeCreated struct {
 			SystemTime string `xml:"SystemTime,attr"`
 		} `xml:"TimeCreated"`
 	} `xml:"System"`
@@ -594,6 +597,13 @@ func runAgentCycle() error {
 }
 
 func runAgentCycleContext(ctx context.Context) error {
+	cfg, err := LoadAgentConfig()
+	if err != nil {
+		return fmt.Errorf("load collection config: %w", err)
+	}
+	if cfg.Collectors != nil {
+		return runConfiguredCollectors(ctx, cfg)
+	}
 	fmt.Println("[*] Updating agent state...")
 	if err := saveAgentState(); err != nil {
 		return fmt.Errorf("save agent state before collection: %w", err)
@@ -606,10 +616,6 @@ func runAgentCycleContext(ctx context.Context) error {
 	logBounds, err := readSecurityEventLogBounds(ctx)
 	if err != nil {
 		return err
-	}
-	cfg, err := LoadAgentConfig()
-	if err != nil {
-		return fmt.Errorf("load Secrust sync config: %w", err)
 	}
 	assessment := assessEventLogCursor(
 		checkpoint.LastEventChannel,
@@ -951,21 +957,48 @@ func runContinuousCollectionLoop(
 	interval time.Duration,
 	collect func(context.Context) error,
 ) {
+	runCollectionLoopWithWake(ctx, interval, nil, collect)
+}
+
+type urgentCollectorChannels struct{}
+
+func runCollectionLoopWithWake(
+	ctx context.Context,
+	interval time.Duration,
+	wake <-chan string,
+	collect func(context.Context) error,
+) {
 	if interval <= 0 {
 		interval = CollectionInterval
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	cycle := ctx
 	for {
 		fmt.Println("[*] Starting collection cycle")
-		if err := collect(ctx); err != nil && ctx.Err() == nil {
+		started := time.Now()
+		if err := collect(cycle); err != nil && ctx.Err() == nil {
 			log.Printf("[!] Agent cycle failed: %v", err)
 		}
+		cycle = ctx
 		select {
 		case <-ctx.Done():
 			log.Println("[+] Agent stopped gracefully")
 			return
 		case <-ticker.C:
+		case channel := <-wake:
+			delay := time.NewTimer(max(500*time.Millisecond, 3*time.Second-time.Since(started)))
+			select {
+			case <-ctx.Done():
+				delay.Stop()
+				return
+			case <-delay.C:
+			}
+			channels := map[string]bool{channel: true}
+			for i := len(wake); i > 0; i-- {
+				channels[<-wake] = true
+			}
+			cycle = context.WithValue(ctx, urgentCollectorChannels{}, channels)
 		}
 	}
 }
@@ -982,12 +1015,16 @@ func runConsoleAgent(ctx context.Context) {
 	} else if client, err := NewSecrustClient(cfg); err != nil {
 		log.Printf("[!] Heartbeat unavailable: %v", err)
 	} else {
+		collectorContext, usbDone := startUSBWorker(ctx, cfg, client)
 		heartbeatDone := make(chan struct{})
 		go func() {
 			defer close(heartbeatDone)
 			runHeartbeatLoop(ctx, client, cfg.HeartbeatInterval())
 		}()
-		runContinuousCollectionLoop(ctx, CollectionInterval, runAgentCycleContext)
+		wake, stop := subscribeUrgentCollectors(cfg.Collectors)
+		defer stop()
+		runCollectionLoopWithWake(collectorContext, CollectionInterval, wake, runAgentCycleContext)
+		<-usbDone
 		<-heartbeatDone
 		return
 	}

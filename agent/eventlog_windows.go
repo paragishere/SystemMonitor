@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -91,12 +94,16 @@ func readSecurityEventPage(
 }
 
 func runWevtutil(ctx context.Context, stdoutLimit int, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, "wevtutil", args...)
+	systemDirectory, err := windows.GetSystemDirectory()
+	if err != nil {
+		return nil, fmt.Errorf("resolve Windows system directory: %w", err)
+	}
+	command := exec.CommandContext(ctx, filepath.Join(systemDirectory, "wevtutil.exe"), args...)
 	stdout := &limitedCommandBuffer{limit: stdoutLimit}
 	stderr := &limitedCommandBuffer{limit: maxEventErrorOutput}
 	command.Stdout = stdout
 	command.Stderr = stderr
-	if err := command.Run(); err != nil {
+	if err := runCollectorCommand(command); err != nil {
 		if stdout.exceeded || stderr.exceeded {
 			return nil, errEventQueryOutputLimit
 		}

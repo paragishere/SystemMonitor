@@ -2,11 +2,21 @@
 agent/system-agent.exe
 /agent/dev-builds/
 *.exe
+*.zip
+*.pfx
+*.p12
+*.pem
+*.key
 
 # Runtime data
 agent/*.json
 agent/*.log
 *.log
+*.db
+*.db-*
+*.sqlite*
+collector_state.json
+usb_inventory_state.json
 *.tmp
 agent_state.json
 managed-agent-state.json

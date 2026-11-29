@@ -13,12 +13,14 @@ import (
 )
 
 type AgentConfig struct {
-	ServerURL                  string `json:"server_url"`
-	AgentKey                   string `json:"agent_key"`
-	HostID                     string `json:"host_id"`
-	HeartbeatIntervalSeconds   int    `json:"heartbeat_interval_seconds"`
-	MaxEventsPerCycle          int    `json:"max_events_per_cycle,omitempty"`
-	InitialEventRecordLookback int    `json:"initial_event_record_lookback,omitempty"`
+	ServerURL                  string                     `json:"server_url"`
+	AgentKey                   string                     `json:"agent_key"`
+	HostID                     string                     `json:"host_id"`
+	HeartbeatIntervalSeconds   int                        `json:"heartbeat_interval_seconds"`
+	MaxEventsPerCycle          int                        `json:"max_events_per_cycle,omitempty"`
+	InitialEventRecordLookback int                        `json:"initial_event_record_lookback,omitempty"`
+	Collectors                 map[string]CollectorConfig `json:"collectors,omitempty"`
+	USBInventory               *USBInventoryConfig        `json:"usb_inventory,omitempty"`
 }
 
 func configPath() string {
@@ -114,6 +116,12 @@ func loadAgentConfig(path string) (AgentConfig, error) {
 	}
 	if cfg.InitialEventRecordLookback < 0 || cfg.InitialEventRecordLookback > 1000 {
 		return AgentConfig{}, errors.New("initial event record lookback must be between 0 and 1000")
+	}
+	if err := validateCollectors(cfg.Collectors); err != nil {
+		return AgentConfig{}, err
+	}
+	if err := validateUSBInventoryConfig(cfg.USBInventory, cfg.Collectors != nil); err != nil {
+		return AgentConfig{}, err
 	}
 
 	// An empty key/host ID is allowed during initial setup.

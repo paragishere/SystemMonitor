@@ -1,0 +1,45 @@
+{
+  "server_url": "https://secrust-lan.example.invalid:8443",
+  "host_id": "",
+  "agent_key": "",
+  "heartbeat_interval_seconds": 30,
+  "usb_inventory": {
+    "enabled": true,
+    "interval_seconds": 30,
+    "report_unrecognized": false,
+    "trusted_device_ids": []
+  },
+  "collectors": {
+    "Security": {
+      "event_ids": [4624, 4625, 4634, 4647, 4648, 4672, 4688, 4689, 4697, 4698, 4699, 4702, 4704, 4705, 4719, 4720, 4722, 4725, 4726, 4732, 4733, 4740, 6416, 6419, 6420, 6421, 6422, 1102],
+      "interval_seconds": 30,
+      "batch_size": 25,
+      "max_events_per_cycle": 100,
+      "initial_record_lookback": 100,
+      "address_mode": "masked",
+      "account_mode": "protected",
+      "failed_logon_threshold": 5,
+      "failed_logon_window_seconds": 300
+    },
+    "System": {
+      "event_ids": [7045],
+      "initial_record_lookback": 100
+    },
+    "Microsoft-Windows-PowerShell/Operational": {
+      "event_ids": [4103, 4104],
+      "interval_seconds": 60,
+      "batch_size": 15,
+      "initial_record_lookback": 100
+    },
+    "PowerShellCore/Operational": {
+      "event_ids": [4103, 4104],
+      "interval_seconds": 60,
+      "batch_size": 15,
+      "initial_record_lookback": 100
+    },
+    "Microsoft-Windows-Windows Defender/Operational": {
+      "event_ids": [1116, 1117, 1118, 5001, 5007],
+      "initial_record_lookback": 100
+    }
+  }
+}

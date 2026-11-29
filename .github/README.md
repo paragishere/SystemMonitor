@@ -1,9 +1,9 @@
 # SystemMonitor for SECRUST
 
-**Windows Security Event Log collector and endpoint heartbeat agent**
+**Windows event, USB storage and endpoint heartbeat agent**
 
 ![Windows](https://img.shields.io/badge/Platform-Windows-0078D4)
-![Go](https://img.shields.io/badge/Go-1.26.5-00ADD8)
+![Go](https://img.shields.io/badge/Go-1.26.11-00ADD8)
 ![Status](https://img.shields.io/badge/Status-Academic%20development-475569)
 
 SystemMonitor sends selected Windows Security events and authenticated heartbeats to the [SECRUST backend and dashboard](https://github.com/paragishere/secrust-rebuild). It supports foreground diagnostics and a managed development console on Windows. This repository contains academic development source.
@@ -19,15 +19,20 @@ SystemMonitor sends selected Windows Security events and authenticated heartbeat
 
 ## Collection and architecture
 
-| Security event ID | Windows event |
+| Source | Supported observations |
 | --- | --- |
-| 4624 | Successful logon |
-| 4625 | Failed logon |
-| 4672 | Special privileges assigned to a new logon |
+| Security | Logon success and failure (4624, 4625), privilege assignment (4672, 4704, 4705), process creation and exit (4688, 4689), account and group activity, service and task activity, and device audit events. |
+| Security network auditing | Optional 5156 and 5157 for allowed and blocked connections. Disabled in the example configuration. |
+| System | Service installation (7045). |
+| PowerShell and PowerShell Core Operational | Module and script block observations (4103, 4104) when the relevant channel and logging are enabled. Raw script content is excluded. |
+| Defender Operational | Detection, action, action failure and protection or configuration changes (1116, 1117, 1118, 5001, 5007). |
+| USB storage | Windows disk interface notifications and periodic inventory reconciliation. Includes protected identity, capacity and drive letters when available. |
 
 ```mermaid
 flowchart LR
-    Win["Windows Security log"] --> Collector["Bounded, oldest-first collector"]
+    Win["Windows event channels"] --> Collector["Bounded, oldest-first collectors"]
+    Disk["Windows disk notifications"] --> USB["USB inventory and durable outbox"]
+    USB --> Batch
     Cursor[("Local EventRecordID checkpoint")] --> Collector
     Collector --> Batch["Normalize and batch"]
     Batch -->|X-Agent-Key| Receiver["SECRUST ingest API"]
@@ -38,7 +43,7 @@ flowchart LR
 
 ## Build and enroll
 
-Use Windows, PowerShell, and Go 1.26.5 or a compatible patched toolchain.
+Use Windows, PowerShell and Go 1.26.11 or a compatible newer toolchain.
 
 ```powershell
 git clone https://github.com/paragishere/SystemMonitor.git
@@ -47,10 +52,10 @@ go build -o system-agent.exe .
 ```
 
 1. Register a dedicated Windows endpoint in the SECRUST dashboard as an authorized admin or manager.
-2. Keep the displayed host ID and one-time agent key in a protected local agent data directory. Create its `config.json` from the [blank template](../agent/examples/phaseg-agent-config.template.json).
+2. Keep the displayed host ID and one-time agent key in a protected local agent data directory. Create its `config.json` from the [blank V2 template](../agent/examples/agent-v2-config.template.json). Existing configurations without a collector allowlist use the legacy Security collector.
 3. Use an elevated PowerShell session if your account cannot read the Security channel. Use normal Windows UAC approval. No service installation is required for console mode.
 
-The configuration needs `server_url`, `host_id`, and `agent_key`. The optional `heartbeat_interval_seconds` defaults to 60. Use HTTPS for a remote backend. HTTP is reserved for a loopback origin.
+The configuration needs `server_url`, `host_id` and `agent_key`. The optional `heartbeat_interval_seconds` defaults to 60. Use HTTPS for a remote backend. HTTP is reserved for a loopback origin. Run the [read-only readiness checker](../agent/tools/test-secrust-audit-readiness.ps1) to see which channels and audit settings are available.
 
 ## Start, stop and status
 
@@ -79,7 +84,7 @@ The manager uses normal UAC for startup when needed. If status or stop cannot in
 
 The agent authenticates `POST /api/endpoint/heartbeat` and `POST /api/endpoint/events` with the endpoint’s `X-Agent-Key`. Check both **Backend reachability** and **Agent authentication** in managed status. Accepted heartbeats update the endpoint’s last-seen record. The dashboard marks active endpoints stale after roughly two minutes, so choose an interval below that threshold for continuous monitoring.
 
-The collector reads bounded pages of up to 100 records, oldest first. It persists the channel and EventRecordID after acceptance. Stable event IDs and backend deduplication make replay safe if an acknowledgement or local checkpoint write is interrupted. Transient failures use bounded backoff. A rejected upload leaves the cursor at its last successful position. Retention gaps and log resets can make earlier records unavailable.
+Collectors read bounded pages of up to 100 records, oldest first. Each channel persists its EventRecordID after acceptance. Stable IDs and backend deduplication protect replay. Transient failures use bounded backoff. Selected configured Security (4625, 1102) and Defender (1116, 1118) events can wake collection early. USB transitions use an independent bounded durable outbox. Retention gaps and log resets can make earlier records unavailable.
 
 ## Troubleshooting
 
@@ -95,4 +100,4 @@ The collector reads bounded pages of up to 100 records, oldest first. It persist
 
 Keep keys, configuration, checkpoints, and logs outside source control. Restrict local file access and grant only the Windows privileges needed for collection. Rotating a key requires securely updating the same endpoint’s configuration.
 
-The academic project verified real Windows event delivery and heartbeat persistence, plus isolated restart, retry, and checkpoint cases. Coverage is limited to selected Windows Security events. Delivery depends on source retention and backend acceptance. The Go toolchain used for academic checks has documented advisories. Review current dependencies and deployment controls before using the agent beyond a controlled environment.
+The academic project verified real Windows event delivery and heartbeats with earlier builds. Focused tests verified native disk subscription registration, duplicate notification handling, collector identity matching, retry and checkpoint behavior. Agent 0.2.3 physical insertion, removal and detection-to-dashboard latency remain pending. Windows can also withdraw a disk interface during safe ejection or a device-state change. Network aggregation and persistent endpoint alert lifecycle remain open. This is academic development source for controlled environments.

@@ -1,12 +1,25 @@
 # Secrust Agent Configuration
 
+## Agent 0.2.3 collector configuration
+
+Use [the blank V2 template](examples/agent-v2-config.template.json) to opt
+in to independent Windows channel collectors and USB inventory. Keep the
+populated configuration in the agent data directory. The readiness
+checker reports channel access and audit-policy prerequisites.
+
+USB Inventory uses Windows disk notifications and a periodic fallback.
+The local USB outbox is independent of channel checkpoints. Preserve
+both when upgrading an existing enrollment. Endpoint details show the
+latest authenticated collector health and the USB notification mode.
+Configurations without a collector allowlist use the legacy collector.
+
 ## Phase J managed development build
 
 The manager reports public backend reachability and accepted authenticated heartbeat evidence separately. After a verified cutover, launch the tested Phase J executable from a manually elevated PowerShell with `& .\tools\secrust-agent.ps1 start -UsePhaseJBuild`. The executable is built as `dev-builds/system-agent-phase-j.exe` with `go build -buildvcs=false -o dev-builds/system-agent-phase-j.exe .`. Status and stop verify the recorded PID, start time, executable and managed session regardless of which build is running. The Phase J build records successful event delivery after backend acknowledgement. The isolated config and EventRecordID checkpoint remain in the existing Phase G data directory.
 
 ## Recovery status — 2026-11-27
 
-The latest saved Phase G evidence records 21 synthetic browser scenarios passed, 21 real Security events persisted, 11 accepted managed-agent heartbeats, and checkpoint EventRecordID `340225` matching persisted data. This is historical validation, not a claim that the agent or backend is currently running. The VS Code backend launch does not start the agent. Use the managed `secrust-agent` commands only when intentionally operating the isolated development agent, and keep its existing credential and checkpoint files in place.
+Phase G verified synthetic browser scenarios, persisted real Security events and authenticated managed-agent heartbeats. The acknowledged checkpoint matched the persisted event. Keep the enrollment and checkpoint files in the protected agent data directory. The VS Code backend launch does not start the agent.
 
 ## Bounded development console run
 
@@ -41,7 +54,7 @@ The blank example is in `examples/phaseg-agent-config.template.json`. Keep enrol
 
 The wrapper validates the Go process readiness marker using its `pid` and `session_id` fields. It compares the saved UTC startup timestamp to the actual process start time so `status` and `stop` can verify the process even when PowerShell deserializes JSON timestamps as date values. If Windows withholds the elevated process's command line or executable path, use the manager from elevated PowerShell to establish process identity.
 
-The approved Phase G development build supports the local PowerShell wrapper in `tools/secrust-agent.ps1`. Install the `secrust-agent` function into the current user's all-hosts PowerShell profile by running `& 'D:\d drive data\major\SystemMonitor\agent\tools\install-secrust-agent-command.ps1'` once, then open a new PowerShell window. Use `secrust-agent start`, `secrust-agent status`, and `secrust-agent stop` from any directory. The wrapper starts only `dev-builds\system-agent-phaseg-managed-20261124.exe`, using `%USERPROFILE%\AppData\Local\Temp\SecrustPhaseGAgent`; it never reads or changes ProgramData configuration. Start uses the normal Windows UAC prompt because Security channel access may require an elevated console. Status, stop, and the one-time profile setup do not require admin rights; if Windows denies process inspection, stop fails safely without signaling or killing a process.
+From the agent checkout, run `& .\tools\install-secrust-agent-command.ps1` once to install the managed command into the current user's all-hosts PowerShell profile. Open a new PowerShell window to use `secrust-agent start`, `secrust-agent status`, and `secrust-agent stop`. The wrapper uses the isolated managed data directory and an explicitly selected development build. Start uses normal Windows UAC when needed. Status or stop may also require elevation to verify process identity.
 
 Managed stop uses a per-run local Windows event and the agent's normal cancellation path. It does not call `Stop-Process`; it verifies PID, executable path, process start time, and session marker before signaling. The agent holds a named per-data-directory lock to prevent duplicate managed processes. The wrapper stores only process identity and local backend URL in `managed-agent-state.json`; the key and checkpoint remain in their existing protected files. A missing local backend is reported, but does not prevent the agent from starting; the agent continues its configured heartbeat retries and collection cycles. Stop waits up to 45 seconds and never forces process termination. This is a foreground console process hidden in the background, not a Windows service or boot-start task.
 

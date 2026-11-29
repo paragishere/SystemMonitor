@@ -438,6 +438,38 @@ func TestSecrustBackendAgentE2E(t *testing.T) {
 		)
 	}
 
+	// The same authenticated API accepts V2 evidence from two independent
+	// collectors and exposes the latest authenticated health to the dashboard.
+	v2Config := agentConfig
+	v2Config.Collectors = map[string]CollectorConfig{
+		"Security": {EventIDs: []int{4688}}, "System": {EventIDs: []int{7045}},
+	}
+	v2Client, err := NewSecrustClient(v2Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collectorState, err := loadCollectorState()
+	if err != nil || collectorState["Security"].RecordID != 10999 {
+		t.Fatal("legacy cursor did not seed V2")
+	}
+	source := fixtureCollectors{oldest: 11000, newest: 11000, stamp: "2026-11-23T10:18:00Z"}
+	if err := runCollectors(context.Background(), source, v2Config, collectorState, saveCollectorState, v2Client.SendEvents, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := v2Client.SendHeartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	status, body = e2eRequest(t, webClient, http.MethodGet, baseURL+"/api/endpoints", nil, "")
+	if status != http.StatusOK || !strings.Contains(string(body), `"collector_health"`) ||
+		!strings.Contains(string(body), `"operational"`) {
+		t.Fatal("authenticated dashboard health is missing")
+	}
+	status, body = e2eRequest(t, webClient, http.MethodGet, baseURL+"/api/events?category=process&event_id=4688", nil, "")
+	if status != http.StatusOK || !strings.Contains(string(body), `"event_type":"process_created"`) ||
+		strings.Contains(string(body), `"event_type":"service_installed"`) {
+		t.Fatal("structured category filter failed")
+	}
+
 	// Rotate the credential through the authenticated dashboard API. The old
 	// client must fail while a client loaded from the replaced temp config works.
 	csrfToken = e2eCSRFCookie(t, jar, baseURL)
